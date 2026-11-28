@@ -4,6 +4,7 @@
 
 from typing import Any, Dict, Optional, Tuple
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from schema import Group, Patch, SCIM_PATCH_OP
@@ -50,6 +51,9 @@ def create_group(
         return 201, body, body.get("meta", {}).get("location")
     except ValidationError:
         return 422, _scim_error(422, "Invalid Group resource"), None
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException as exc:
+        return exc.status_code, _scim_error(exc.status_code, str(exc.detail)), None
     except Exception as exc:
         return 404, _scim_error(404, f"Error: {exc}"), None
 
@@ -89,6 +93,9 @@ def update_group(
             )
         body = dump_resource(resource)
         return 200, body, body.get("meta", {}).get("location")
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException as exc:
+        return exc.status_code, _scim_error(exc.status_code, str(exc.detail)), None
     except Exception as exc:
         return 404, _scim_error(404, f"Error: {exc}"), None
 
@@ -134,6 +141,9 @@ def patch_group(
             )
         body = dump_resource(updated)
         return 200, body, body.get("meta", {}).get("location")
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException as exc:
+        return exc.status_code, _scim_error(exc.status_code, str(exc.detail)), None
     except Exception as exc:
         return 400, _scim_error(400, f"Error: {exc}"), None
 

@@ -6,6 +6,8 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
+from fastapi import HTTPException
+
 from schema import SCIM_BULK_RESPONSE
 from services import groups as group_ops
 from services import users as user_ops
@@ -214,7 +216,20 @@ def execute_bulk(
     error_count = 0
 
     for operation in operations:
-        result = execute_single_operation(operation, bulk_ids)
+        try:
+            result = execute_single_operation(operation, bulk_ids)
+        except HTTPException as exc:
+            # A failing backend fails this operation, not the whole request
+            result = _operation_response(
+                operation.get("method") or "",
+                exc.status_code,
+                bulk_id=operation.get("bulkId"),
+                body={
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                    "detail": str(exc.detail),
+                    "status": str(exc.status_code),
+                },
+            )
         results.append(result)
         try:
             status_code = int(result.get("status", "500"))

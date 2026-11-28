@@ -108,6 +108,9 @@ async def create_group(
             status_code=422,
             detail="Invalid Group resource"
         )
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(
             "[CREATE_GROUP] %s, %s",
@@ -160,6 +163,9 @@ async def update_group(id: str, group: Group, request: Request, response: Respon
         )
 
         return dump_resource(resource, response)
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=404, detail=f"Error: {short_error_detail(e)}"

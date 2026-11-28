@@ -52,6 +52,9 @@ def create_user(
         body = dump_resource(resource)
         location = body.get("meta", {}).get("location")
         return 201, body, location
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException as exc:
+        return exc.status_code, _scim_error(exc.status_code, str(exc.detail)), None
     except Exception as exc:
         return 404, _scim_error(404, f"Error: {exc}"), None
 
@@ -94,6 +97,9 @@ def update_user(
                 emit_user_lifecycle_event(lifecycle, resource, base_path=BASE_PATH)
         body = dump_resource(resource)
         return 200, body, body.get("meta", {}).get("location")
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException as exc:
+        return exc.status_code, _scim_error(exc.status_code, str(exc.detail)), None
     except Exception as exc:
         return 404, _scim_error(404, f"Error: {exc}"), None
 

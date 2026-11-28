@@ -164,6 +164,9 @@ async def create_user(
                 status_code=422,
                 detail="Invalid User resource",
             )
+        # A backend error keeps its own status, e.g. 503, not 404
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(
                 "[CREATE_USER reuse] %s, %s",
@@ -186,6 +189,9 @@ async def create_user(
             status_code=422,
             detail="Invalid User resource"
         )
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(
             "[CREATE_USER] %s, %s",
@@ -248,6 +254,9 @@ async def update_user(id: str, user: User, request: Request, response: Response)
 
         return dump_resource(resource, response)
 
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=404, detail=f"Error: {short_error_detail(e)}"

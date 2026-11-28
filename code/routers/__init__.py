@@ -228,6 +228,9 @@ def get_all_resources(
                 Filter(query)
             ) or []
         )
+    # A backend error keeps its own status, e.g. 503, not 404
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
 
