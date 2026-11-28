@@ -109,6 +109,7 @@ At this moment the following Plugin Options are implementated:
 * Evolveum MidPoint (Users→UserType, Groups→RoleType via MidPoint REST) — see [MidPoint plugin](#midpoint-plugin)
 * LDAP
 * iRODS (Integrated Rule-Oriented Data System)
+* FreeIPA (Users→stage users, Groups→POSIX groups via JSON-RPC) — see [FreeIPA plugin](#freeipa-plugin)
 
 The actual Plugin is selected by providing the corresponding envrionment variables, see below.
 
@@ -138,6 +139,70 @@ services:
 If you already use another extension attribute name or namespace, override `MIDPOINT_SCIM_EXTENSION_NS`, `MIDPOINT_SCIM_EXTENSION_ATTR`, and optionally `MIDPOINT_SCIM_DETAILS_PATH` to match your SchemaType — the item must exist on both UserType and RoleType. Prefer DisplayHint `HIDDEN` so operators do not edit the raw JSON in the GUI.
 
 With `MIDPOINT_LEADING_GROUPS=true` (default), SCIM Group create binds to an existing MidPoint Role by `displayName`, and Group DELETE does not delete that Role (useful when MidPoint is system of record and another system echoes Group operations over SCIM).
+
+### FreeIPA plugin
+
+When `FREEIPA_URL` is set, SCIM resources are provisioned to FreeIPA through its JSON-RPC API. Only one backend is used: with `FREEIPA_URL` set it is the FreeIPA plugin, whatever other backend settings are present. Like the other backends, it keeps the complete SCIM document in the target itself: SCIM users and groups get the auxiliary object class `mozillaAbPersonAlpha`, which ships with every FreeIPA server, with the SCIM id in `mozillaCustom1` and the SCIM document as JSON in `mozillaCustom2`. Writes go through the JSON-RPC API, lookups by SCIM id are LDAP searches on `mozillaCustom1` (`FREEIPA_LDAP_URL`, by default `ldaps://` on the host of `FREEIPA_URL`).
+
+| SCIM action | FreeIPA result |
+| ----------- | -------------- |
+| Create User | Stage user, marked with `userclass` `FREEIPA_USER_CLASS`. An administrator activates it: `ipa stageuser-activate <uid>` |
+| Update User | `stageuser_mod` or `user_mod`, depending on the state of the user |
+| `active: false` / `true` | `user_disable` / `user_enable`. Reversible, keeps group memberships |
+| Delete User | Active user: preserved (`user_del --preserve`), so the UID stays reserved, and its SCIM data is cleared. Stage user: removed |
+| Create User that was preserved before | Moved back to stage for approval, keeps its UID |
+| Create Group | POSIX group named `FREEIPA_GROUP_PREFIX` + SRAM `urn` (or `displayName`), lowercased, other characters replaced by `-` |
+| Update Group | Members are synchronized. The group name does not change after creation, `description` does |
+| Delete Group | All members and the SCIM data are removed, the group is kept because its GID may own files. Remove it with `ipa group-del` when no longer needed |
+
+**Activation and group membership.** Stage users cannot be group members. Memberships are applied every `FREEIPA_RECONCILE_INTERVAL` seconds, so a user joins its groups up to that long after activation. A deactivation received while the user was staged is applied the same way.
+
+**Background thread.** Unlike the other backends, the FreeIPA plugin starts a thread of its own: when `data/__init__.py` selects the plugin, it starts a daemon thread named `freeipa-reconcile`. Every `FREEIPA_RECONCILE_INTERVAL` seconds (default 300) it adds members that were still staged during the SCIM write, and disables users that SCIM deactivated while they were staged. FreeIPA does not report an activation, so this polls. `FREEIPA_RECONCILE_INTERVAL=0` turns the thread off. Each worker process starts its own thread, so run a single worker (the default of uvicorn).
+
+**Ownership.** A user without the `userclass` marker is never changed: creating `admin` over SCIM returns 409. The group prefix keeps SCIM away from FreeIPA's own groups. Every group with the prefix belongs to SCIM, so members added by hand are removed again.
+
+**SCIM is leading for what it sends.** Every update writes the name, e-mail addresses and SSH keys from SCIM, so e-mail addresses or SSH keys an administrator added in FreeIPA by hand disappear at the next update. Other attributes are left alone.
+
+**Administrators decide.** Deleting a stage user rejects it: it is gone for SCIM, so an update returns 404. When SRAM creates the user again, it is staged again, which is a reason to look into it. A user preserved by hand is gone for SCIM as well; a new SCIM create stages it again with its old UID.
+
+**UIDs and GIDs.** By default FreeIPA numbers users and groups from its own ID range. With `FREEIPA_ID_MIN` and `FREEIPA_ID_MAX` set, they get numbers from that range instead, for instance to keep them apart from users of a trusted AD domain that keep their own `uidNumber`. Numbers only go up and are never handed out twice, also not after the user or group that had one is deleted for good. A user gets one number, used as its UID and as the GID of its private group. The last number used is kept in FreeIPA, in the description of the non-POSIX group `FREEIPA_ID_COUNTER`: each step replaces that exact value in one LDAP modify, so several SCIM servers can share the counter. FreeIPA does not refuse duplicate numbers that are set explicitly, so a number already used by any user, stage user, preserved user or group is skipped. When the range is full, creates fail with a 503. Register the range with `ipa idrange-add` (and restart `dirsrv`), so the new entries get SIDs.
+
+**Passwords.** The plugin never sets a password, users log in with their SSH key from SRAM. Without a password there is no Kerberos ticket: for `sudo`, use rules with the `!authenticate` option.
+
+Preparing FreeIPA:
+
+```bash
+ipa role-add "SCIM provisioning"
+ipa role-add-privilege "SCIM provisioning" \
+    --privileges="User Administrators" \
+    --privileges="Stage User Administrators" \
+    --privileges="Group Administrators"
+ipa user-add scim --first=SCIM --last=Service --password
+ipa role-add-member "SCIM provisioning" --users=scim
+kinit scim    # the initial password has expired, set the final one here
+
+# Read and write the two SCIM fields on users and groups
+for type in user group; do
+    ipa permission-add "SCIM - Manage SCIM data of ${type}s" --type=$type \
+        --right=read --right=search --right=compare --right=write \
+        --attrs=mozillacustom1 --attrs=mozillacustom2
+done
+ipa privilege-add "SCIM data"
+ipa privilege-add-permission "SCIM data" \
+    --permissions="SCIM - Manage SCIM data of users" \
+    --permissions="SCIM - Manage SCIM data of groups"
+ipa role-add-privilege "SCIM provisioning" --privileges="SCIM data"
+```
+
+Add an equality index on `mozillaCustom1`, on every FreeIPA server: `dsconf <instance> backend index add --attr mozillaCustom1 --index-type eq --reindex userRoot`. Without it, every lookup by SCIM id scans all users; with 5000 users that took 141 ms instead of 1 ms per lookup.
+
+Listings and filters, which the server also uses to check `userName` and `externalId` before every create and update, go through all resources and read each one. The plugin answers those reads from the one LDAP search it does for the listing, so a listing costs one search per container, not one per resource. That snapshot is kept per thread, only during that pass, for at most 10 seconds, and is dropped on every write. With 5000 users: create 2–4 s, update 0.8 s, listing 0.7 s, where reading each resource separately took about 15 s each.
+
+These privileges are broad, so protect `FREEIPA_PASSWORD` accordingly. The password of this account is subject to a password policy: when it expires, requests fail with a 503 that mentions `password-expired`. Give the account a policy with a long lifetime.
+
+The FreeIPA CA is not publicly trusted: copy `/etc/ipa/ca.crt` from the server and point `FREEIPA_CA_CERT` to it.
+
+Provisioned users can only log in on a host when an HBAC rule allows it. Replace the default `allow_all` rule by rules for the `sram-` groups.
 
 ## Environment variables
 
@@ -176,6 +241,17 @@ This image uses environment variables for configuration.
 | `IRODS_ZONE` | iRODS zone name | tempZone | |
 | `IRODS_ADMIN_USERNAME` | iRODS service username for authentication | rods | |
 | `IRODS_ADMIN_PASSWORD` | iRODS service password for authentication | | |
+| `FREEIPA_URL` | FreeIPA server URL. Enables the FreeIPA plugin | `https://ipa.example.org` | |
+| `FREEIPA_USERNAME` | FreeIPA service account | `scim` | `scim` |
+| `FREEIPA_PASSWORD` | Password of the service account<br /><br />**Mandatory when FREEIPA_URL is set** | | |
+| `FREEIPA_CA_CERT` | Path to the FreeIPA CA certificate | `/etc/ipa/ca.crt` | system CAs |
+| `FREEIPA_TIMEOUT` | Seconds per request to FreeIPA. Adding members to a large group is slow | `120` | `60` |
+| `FREEIPA_LDAP_URL` | LDAP server for lookups by SCIM id, as the same service account | `ldaps://ipa.example.org` | `ldaps://` + host of `FREEIPA_URL` |
+| `FREEIPA_USER_CLASS` | `userclass` marking users as managed by SCIM | `scim` | `scim` |
+| `FREEIPA_GROUP_PREFIX` | Prefix of group names, may not be empty | `sram-` | `sram-` |
+| `FREEIPA_RECONCILE_INTERVAL` | Seconds between applying pending memberships, 0 disables this | `300` | `300` |
+| `FREEIPA_ID_MIN`, `FREEIPA_ID_MAX` | Range for the UIDs and GIDs of SCIM users and groups. Set both or neither | `1000000`, `1099999` | FreeIPA's own range |
+| `FREEIPA_ID_COUNTER` | Group that holds the ID counter, may not start with `FREEIPA_GROUP_PREFIX` | `scim-id-counter` | `scim-id-counter` |
 | `USER_MAPPING` | A JSON string that specify how attribute values should be mapped to different attributes | '{"userName": "sram_user_extension.eduPersonUniqueId"} | |
 | `GROUP_MAPPING` | A JSON string that specify how attribute values should be mapped to different attributes | '{"id": "displanNameuser_extension.eduPersonUniqueId"} | |
 | `USER_MODEL_NAME` | User model name | myUsers | Users |

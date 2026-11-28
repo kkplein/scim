@@ -4,6 +4,9 @@ import os
 
 from data.plugins import Plugin
 
+# Backend option: FreeIPA
+freeipa_url = os.environ.get("FREEIPA_URL", None)
+
 # Backend option: LDAP
 DEFAULT_LDAP_BASENAME = "dc=example,dc=org"
 
@@ -50,7 +53,68 @@ user_model = Plugin().USERS
 group_model = Plugin().GROUPS
 
 
-if ldap_hostname:
+if freeipa_url:
+    from data.plugins.freeipa import (
+        FreeIPAClient, FreeIPADirectory, FreeIPAUserPlugin,
+        FreeIPAGroupPlugin, IDAllocator, start_reconciler
+    )
+
+    freeipa_password = os.environ.get("FREEIPA_PASSWORD", None)
+    if not freeipa_password:
+        raise Exception("FREEIPA_PASSWORD is required for the FreeIPA plugin")
+
+    freeipa_username = os.environ.get("FREEIPA_USERNAME", "scim")
+    freeipa_ca_cert = os.environ.get("FREEIPA_CA_CERT", None)
+
+    # Seconds per FreeIPA request
+    freeipa_timeout = int(os.environ.get("FREEIPA_TIMEOUT", "60"))
+
+    freeipa_client = FreeIPAClient(
+        freeipa_url, freeipa_username, freeipa_password, freeipa_ca_cert,
+        freeipa_timeout
+    )
+    # The SCIM data is kept in FreeIPA, found with LDAP searches
+    freeipa_directory = FreeIPADirectory(
+        freeipa_url, freeipa_username, freeipa_password, freeipa_ca_cert,
+        os.environ.get("FREEIPA_LDAP_URL", None), freeipa_timeout
+    )
+
+    # Optional: UIDs and GIDs from a dedicated range, instead of FreeIPA's own
+    freeipa_ids = None
+    freeipa_id_min = os.environ.get("FREEIPA_ID_MIN", None)
+    freeipa_id_max = os.environ.get("FREEIPA_ID_MAX", None)
+    if freeipa_id_min or freeipa_id_max:
+        if not (freeipa_id_min and freeipa_id_max):
+            raise Exception("Set both FREEIPA_ID_MIN and FREEIPA_ID_MAX")
+
+        freeipa_ids = IDAllocator(
+            freeipa_client,
+            int(freeipa_id_min),
+            int(freeipa_id_max),
+            os.environ.get("FREEIPA_ID_COUNTER", "scim-id-counter")
+        )
+
+    Users = FreeIPAUserPlugin(
+        user_model,
+        freeipa_client,
+        freeipa_directory,
+        os.environ.get("FREEIPA_USER_CLASS", "scim"),
+        freeipa_ids
+    )
+    Groups = FreeIPAGroupPlugin(
+        group_model,
+        freeipa_client,
+        freeipa_directory,
+        Users,
+        os.environ.get("FREEIPA_GROUP_PREFIX", "sram-"),
+        freeipa_ids
+    )
+    # Starts a background thread, see start_reconciler
+    start_reconciler(
+        Users, Groups, int(os.environ.get("FREEIPA_RECONCILE_INTERVAL", "300"))
+    )
+
+elif ldap_hostname:
     from data.plugins.ldap import LDAP_Plugin
 
     def user_dn(cls):
